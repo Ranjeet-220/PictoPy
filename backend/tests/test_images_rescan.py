@@ -15,12 +15,18 @@ from typing import Any, Iterator, List
 import pytest
 from PIL import Image
 
+from app.database.face_clusters import db_create_clusters_table
+from app.database.faces import db_create_faces_table
+from app.database.image_embeddings import db_create_image_embeddings_table
+from app.database.video_frames import db_create_video_frames_tables
 from app.database.folders import db_create_folders_table
 from app.database.images import (
     ImageSyncState,
     db_bulk_insert_images,
     db_create_images_table,
     db_get_image_sync_state_by_folder_ids,
+    db_get_untagged_images,
+    db_get_unembedded_images,
 )
 from app.database.yolo_mapping import db_create_YOLO_classes_table
 from app.utils.images import (
@@ -439,6 +445,83 @@ class TestRescanningAFolder:
         conn.close()
 
         assert before == after
+
+    @pytest.mark.parametrize(
+        "replace,fail_write",
+        [(True, False), (False, False), (True, True)],
+        ids=["replace", "repair", "rollback"],
+    )
+    def test_only_replacement_invalidates_ai(
+        self,
+        library: Path,
+        test_db: str,
+        monkeypatch: pytest.MonkeyPatch,
+        replace: bool,
+        fail_write: bool,
+    ) -> None:
+        monkeypatch.setattr("app.database.faces.DATABASE_PATH", test_db)
+        monkeypatch.setattr("app.database.face_clusters.DATABASE_PATH", test_db)
+        db_create_clusters_table()
+        db_create_faces_table()
+        db_create_image_embeddings_table()
+        db_create_video_frames_tables()
+
+        folder_data = [(str(library), "folder-1", False)]
+        path = library / "p0.jpg"
+        timestamp = 1700000000 * 10**9
+        os.utime(path, ns=(timestamp, timestamp))
+        assert image_util_process_folder_images(folder_data)
+        conn = sqlite3.connect(test_db)
+        try:
+            image_id, thumbnail = conn.execute(
+                "SELECT id, thumbnailPath FROM images WHERE path = ?", (str(path),)
+            ).fetchone()
+            conn.execute(
+                "UPDATE images SET isFavourite=1, isTagged=1, isEmbedded=1, "
+                "latitude=42, longitude=7 WHERE id=?",
+                (image_id,),
+            )
+            conn.execute("INSERT INTO image_classes VALUES (?, 0, NULL)", (image_id,))
+            conn.execute("INSERT INTO image_classes VALUES (?, 1001, 0.9)", (image_id,))
+            conn.execute("INSERT INTO faces (image_id) VALUES (?)", (image_id,))
+            conn.execute(
+                "INSERT INTO image_embeddings (image_id, model_version, embedding) "
+                "VALUES (?, 'old', X'00')",
+                (image_id,),
+            )
+            if fail_write:
+                conn.execute(
+                    "CREATE TRIGGER reject_replacement BEFORE UPDATE OF metadata "
+                    "ON images BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+                )
+            conn.commit()
+
+            if replace:
+                _photo(path, (90, 40, 0))
+                os.utime(path, ns=(timestamp, timestamp + 500_000_000))
+            else:
+                os.unlink(thumbnail)
+
+            assert image_util_process_folder_images(folder_data) is not fail_write
+            invalidated = replace and not fail_write
+            row = conn.execute(
+                "SELECT id, isFavourite, isTagged, isEmbedded, latitude, longitude, "
+                "thumbnailPath FROM images WHERE path=?",
+                (str(path),),
+            ).fetchone()
+            assert row[:4] == (image_id, 1, not invalidated, not invalidated)
+            assert row[4:6] == ((None, None) if invalidated else (42, 7))
+            assert Path(row[6]).is_file()
+            for pending in (db_get_untagged_images, db_get_unembedded_images):
+                assert (image_id in {image["id"] for image in pending()}) == invalidated
+            expected = {"image_classes": 2, "faces": 1, "image_embeddings": 1}
+            for table, original_count in expected.items():
+                count = conn.execute(
+                    f"SELECT COUNT(*) FROM {table} WHERE image_id=?", (image_id,)
+                ).fetchone()[0]
+                assert count == (0 if invalidated else original_count)
+        finally:
+            conn.close()
 
     def test_a_sidecar_copied_in_after_the_photo_is_read(
         self, library: Path, test_db: str

@@ -308,6 +308,9 @@ def image_util_is_unchanged(
     if stats.st_size != recorded_size or int(stats.st_mtime) != recorded_mtime:
         return False
 
+    if "file_mtime_ns" in recorded and stats.st_mtime_ns != recorded["file_mtime_ns"]:
+        return False
+
     # A Takeout sidecar can land after its photo, and that leaves the photo's
     # own size and mtime untouched. Only rows still on the mtime stand-in can
     # gain from it, so only they pay for the lookup.
@@ -883,6 +886,7 @@ def image_util_extract_metadata(image_path: str) -> dict:
                 # coarser mtime would otherwise never compare equal to its own
                 # float from a previous scan.
                 "file_mtime": int(stats.st_mtime),
+                "file_mtime_ns": stats.st_mtime_ns,
                 "item_type": mime_type,
             }
 
@@ -903,6 +907,7 @@ def image_util_extract_metadata(image_path: str) -> dict:
                 "file_location": image_path,
                 "file_size": stats.st_size,
                 "file_mtime": int(stats.st_mtime),
+                "file_mtime_ns": stats.st_mtime_ns,
                 "width": 0,
                 "height": 0,
                 "item_type": "unknown",

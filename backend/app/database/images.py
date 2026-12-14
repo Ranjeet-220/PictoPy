@@ -1,7 +1,18 @@
 # Standard library imports
 import os
 import sqlite3
-from typing import Any, Dict, List, Mapping, Set, Tuple, TypedDict, Union, Optional
+from typing import (
+    Any,
+    Dict,
+    List,
+    Mapping,
+    Set,
+    Tuple,
+    TypedDict,
+    Union,
+    Optional,
+    NotRequired,
+)
 import json
 
 from datetime import datetime
@@ -68,6 +79,7 @@ class ImageSyncState(TypedDict):
     thumbnailPath: Optional[str]
     file_size: Optional[int]
     file_mtime: Optional[int]
+    file_mtime_ns: NotRequired[int]
     date_source: Optional[str]
 
 
@@ -173,6 +185,61 @@ def db_create_images_table() -> None:
     conn.close()
 
 
+def _source_changed(old: str, new: Union[Mapping[str, Any], str]) -> bool:
+    """A missing thumbnail or a late Takeout sidecar can also cause a reread."""
+    try:
+        before = json.loads(old)
+        after = json.loads(new) if isinstance(new, str) else new
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(before, dict) or not isinstance(after, Mapping):
+        return False
+    # Legacy rows have no subsecond timestamp. Compare only known fields so
+    # adding that metadata alone never discards existing face associations.
+    for key in ("file_size", "file_mtime", "file_mtime_ns"):
+        previous = _as_int(before.get(key))
+        current = _as_int(after.get(key))
+        if previous is not None and current is not None and previous != current:
+            return True
+    return False
+
+
+def _invalidate_replaced_images(
+    cursor: sqlite3.Cursor, records: List[ImageRecord]
+) -> None:
+    """Keep image IDs, favourites and albums while retiring the old file's AI data."""
+    incoming = {record["path"]: record["metadata"] for record in records}
+    paths = list(incoming)
+    replaced: List[Tuple[ImageId]] = []
+    for start in range(0, len(paths), SQLITE_ID_CHUNK):
+        chunk = paths[start : start + SQLITE_ID_CHUNK]
+        placeholders = ",".join("?" for _ in chunk)
+        rows = cursor.execute(
+            f"SELECT id, path, metadata FROM images WHERE path IN ({placeholders})",
+            chunk,
+        )
+        replaced.extend(
+            (image_id,)
+            for image_id, path, metadata in rows
+            if _source_changed(metadata, incoming[path])
+        )
+    if not replaced:
+        return
+
+    cursor.executemany(
+        "UPDATE images SET isTagged = 0, isEmbedded = 0, latitude = NULL, "
+        "longitude = NULL WHERE id = ?",
+        replaced,
+    )
+    tables = {
+        row[0]
+        for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    for table in ("image_classes", "faces", "image_embeddings"):
+        if table in tables:
+            cursor.executemany(f"DELETE FROM {table} WHERE image_id = ?", replaced)
+
+
 def db_bulk_insert_images(image_records: List[ImageRecord]) -> bool:
     """Insert multiple image records in a single transaction."""
     if not image_records:
@@ -190,6 +257,9 @@ def db_bulk_insert_images(image_records: List[ImageRecord]) -> bool:
             {**record, "path_norm": _normalise_path(record["path"])}
             for record in image_records
         ]
+        # Compare and invalidate against the same snapshot the upsert writes.
+        cursor.execute("BEGIN IMMEDIATE")
+        _invalidate_replaced_images(cursor, image_records)
         cursor.executemany(
             """
             INSERT INTO images (id, path, folder_id, thumbnailPath, metadata, isTagged, isEmbedded, latitude, longitude, captured_at)
@@ -586,12 +656,16 @@ def db_get_image_sync_state_by_folder_ids(
                     # An unreadable blob just means this row gets re-read.
                     pass
 
-            state[_normalise_path(path)] = ImageSyncState(
+            recorded = ImageSyncState(
                 thumbnailPath=thumbnail_path,
                 file_size=_as_int(parsed.get("file_size")),
                 file_mtime=_as_int(parsed.get("file_mtime")),
                 date_source=parsed.get("date_source"),
             )
+            mtime_ns = _as_int(parsed.get("file_mtime_ns"))
+            if mtime_ns is not None:
+                recorded["file_mtime_ns"] = mtime_ns
+            state[_normalise_path(path)] = recorded
 
         return state
     except sqlite3.Error as e:
